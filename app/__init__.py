@@ -1,0 +1,1 @@
+"""AsphaltOS face embedding service."""

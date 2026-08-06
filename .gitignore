@@ -1,0 +1,17 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.env
+*.egg-info/
+dist/
+build/
+.idea/
+.vscode/
+*.log
+.DS_Store
+
+# Local enrollment fixtures / parity artifacts (personal photos, crops, vectors)
+images/
+!images/.gitkeep

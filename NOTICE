@@ -1,0 +1,29 @@
+MobileFaceNet TFLite conversion — AsphaltOS
+==========================================
+
+This artifact includes a TensorFlow Lite model converted from pretrained
+weights published by the MobileFaceNet_TF project.
+
+Upstream source
+---------------
+Project:  MobileFaceNet_TF
+URL:      https://github.com/sirius-ai/MobileFaceNet_TF
+Commit:   f0bae5982be2e030a89b346e6ce5ac8bdcc8f0e0
+License:  Apache License 2.0
+Authors / copyright holders: as stated in the upstream LICENSE
+  (Copyright 2018 The AI boy xsr-ai and contributors)
+
+Pretrained checkpoint used
+--------------------------
+arch/pretrained_model/MobileFaceNet_TF.ckpt
+(+ accompanying .index / .meta / checkpoint pointer)
+
+Conversion notes
+----------------
+The shipped upstream frozen GraphDef (MobileFaceNet_9925_9680.pb) was NOT
+used for TFLite conversion. The graph was rebuilt from the checkpoint with
+batch-norm in inference mode (is_training=False, trainable=False), then
+frozen and converted to float32 TFLite. See CONVERSION.md.
+
+Third-party code retained under vendor/MobileFaceNet_TF remains under its
+original Apache License 2.0 terms.

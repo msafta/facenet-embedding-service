@@ -1,0 +1,27 @@
+services:
+  embedding:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    ports:
+      # Prefer localhost-only; put Caddy/nginx in front or use private network.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # Optional override of baked-in model (read-only)
+      - ./models:/app/models:ro
+      # Face crops written when EMBEDDING_SAVE_CROPS_DIR is set
+      - ./images:/app/images
+    environment:
+      EMBEDDING_MODEL_PATH: /app/models/mobilefacenet.tflite
+      EMBEDDING_SAVE_CROPS_DIR: /app/images
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://127.0.0.1:8080/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 40s
+    deploy:
+      resources:
+        limits:
+          cpus: "2.0"
+          memory: 2G
