@@ -27,3 +27,19 @@ frozen and converted to float32 TFLite. See CONVERSION.md.
 
 Third-party code retained under vendor/MobileFaceNet_TF remains under its
 original Apache License 2.0 terms.
+
+
+
+
+
+
+
+InsightFace buffalo_s (evaluation)
+----------------------------------
+Source:  https://github.com/deepinsight/insightface/releases/tag/v0.7
+Pack:    buffalo_s.zip
+Files:   models/buffalo_s/*.onnx  (list + SHA-256)
+License: Pretrained models — non-commercial research / evaluation per InsightFace README;
+         commercial use requires license (recognition-oss-pack@insightface.ai).
+Eval:    Confirmed for AsphaltOS technical validation (date / contact note).
+Code:    InsightFace toolkit is MIT; weights are not MIT for production.
