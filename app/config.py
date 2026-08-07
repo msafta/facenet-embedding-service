@@ -6,10 +6,21 @@ from pathlib import Path
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+ENGINE_MOBILEFACENET = "mobilefacenet"
+ENGINE_INSIGHTFACE = "insightface"
+VALID_ENGINES = frozenset({ENGINE_MOBILEFACENET, ENGINE_INSIGHTFACE})
+
+
+def _repo_root() -> Path:
+    return Path(__file__).resolve().parent.parent
+
 
 def _default_model_path() -> str:
-    root = Path(__file__).resolve().parent.parent
-    return str(root / "models" / "mobilefacenet.tflite")
+    return str(_repo_root() / "models" / "mobilefacenet.tflite")
+
+
+def _default_insightface_root() -> str:
+    return str(_repo_root() / "models" / "buffalo_s")
 
 
 class Settings(BaseSettings):
@@ -32,6 +43,13 @@ class Settings(BaseSettings):
     # When set (e.g. /app/images), write detected face crops as JPEG for parity debug.
     embedding_save_crops_dir: str | None = None
 
+    # Dual-engine (env: DEFAULT_ENGINE, INSIGHTFACE_ROOT, …)
+    default_engine: str = ENGINE_MOBILEFACENET
+    insightface_root: str = _default_insightface_root()
+    insightface_model_version: int = 2
+    insightface_embedding_dim: int = 512
+    insightface_pack_name: str = "buffalo_s"
+
 
 @lru_cache
 def get_settings() -> Settings:
@@ -44,3 +62,13 @@ def sha256_file(path: str | Path) -> str:
         for chunk in iter(lambda: f.read(1024 * 1024), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+def normalize_engine(value: str | None, default: str) -> str:
+    raw = (value or default).strip().lower()
+    if raw not in VALID_ENGINES:
+        raise ValueError(
+            f"Invalid engine '{value}'. Expected one of: "
+            f"{', '.join(sorted(VALID_ENGINES))}"
+        )
+    return raw

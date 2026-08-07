@@ -1,6 +1,8 @@
 # VERIFY — Android parity notes
 
-## Locked model
+## Locked models
+
+### MobileFaceNet (default engine)
 
 | Item | Value |
 |------|--------|
@@ -8,13 +10,24 @@
 | SHA-256 | `8005cc62938e041dc2dc2e766e594ca3ce844fca4f4907bc996ad9177015a143` |
 | Dim | **192** |
 | Preprocess | RGB 112×112, `(x - 127.5) / 128.0`, NHWC |
-| Postprocess | L2-normalize (service + Android `FaceEmbedder`) |
-
-Confirm on any host:
+| Postprocess | L2-normalize |
 
 ```bash
 sha256sum -c models/mobilefacenet.tflite.sha256
-# must match Android app/src/main/assets/mobilefacenet.tflite
+```
+
+### InsightFace `buffalo_s`
+
+| Item | Value |
+|------|--------|
+| Dir | `models/buffalo_s/` |
+| Recognition | `w600k_mbf.onnx` |
+| SHA-256 | `9cc6e4a75f0e2bf0b1aed94578f144d15175f357bdc05e815e5c4a02b319eb4f` |
+| Dim | **~512** |
+| Detect/align | Pack SCRFD + landmarks (not MediaPipe) |
+
+```bash
+cd models/buffalo_s && sha256sum -c SHA256SUMS.txt
 ```
 
 ## Service self-checks (automated)
@@ -23,59 +36,50 @@ sha256sum -c models/mobilefacenet.tflite.sha256
 pytest -q
 ```
 
-Expected:
-
 | Check | Target |
 |-------|--------|
-| Health `embeddingDim` | 192 |
-| Health `modelSha256` | starts with `8005cc62…` |
-| Same crop twice (`detectFace=false`) | cosine ≥ **0.99** |
+| Health default `embeddingDim` | 192 |
+| Health `engines.mobilefacenet.ok` | true |
+| MFNet same crop ×2 | cosine ≥ **0.99** |
+| InsightFace same crop ×2 (`detectFace=false`) | cosine ≥ **0.99** (skip if pack missing) |
 | Returned vector L2 | ≈ **1.0** |
-
-**Recorded 2026-08-06** (Docker `python:3.11` image): `pytest -q` → **10 passed**.
-
-Conversion-project baseline (same TFLite, synthetic crops): same-image cosine **1.0**, dim **192** — see AsphaltOS-app-model-conversion `release/VERIFY.md`.
-
-## Android vs server cosine (manual Phase 3)
-
-Do this once before production enroll:
-
-1. Pick one enrollment still (frontal, single face). Apply the **same** EXIF orientation on both sides.
-2. **Phone:** run Settings enroll / self-check so `FaceEmbedder` produces vector **A** from the ML Kit padded crop.
-3. **Service:**  
-   - Option A — full pipeline: `POST /v1/embeddings` with `detectFace=true` → vector **B**.  
-   - Option B — crop parity: export the phone’s padded crop bytes, `detectFace=false` → vector **B′**.
-4. Cosine:
-
-```text
-cos = dot(A, B)   # both already L2-normalized
-```
-
-| Scenario | Expected |
-|----------|----------|
-| Identical crop bytes (`detectFace=false`) | cosine ≥ **0.99** (same TFLite + preprocess) |
-| Full detect+crop (ML Kit vs MediaPipe) | often ≥ **0.90** if faces are clear; lower if boxes diverge — tighten photos or prefer server crop rules documented in `PREPROCESS.md` |
-
-Record results here when measured:
-
-| Date | Fixture | Mode | Cosine | Notes |
-|------|---------|------|--------|-------|
-| 2026-08-06 | `images/20260806_153728.jpg` | server self (`detectFace=true` ×2) | **1.000** | MediaPipe box `{x:401,y:1300,w:1836,h:1836}`; L2=1.0; vector `images/server_vector.txt`; crop `images/20260806_153728_parity-phone_crop.jpg` |
-| 2026-08-06 | `images/20260806_153728.jpg` | Android vs server (`detectFace=true`) | **0.9868** | Confirmed by user — ML Kit crop vs MediaPipe crop; well above ≥0.90 target |
-| _optional_ | `images/20260806_153728.jpg` | Android vs server (`detectFace=false` on phone crop) | | Not required given 0.9868 full-pipeline result |
 
 ## recognitionThreshold
 
-Do **not** use InsightFace-era **0.85**. On-device same-person live scores for this MobileFaceNet are typically ~**0.20–0.35**. Start mobile config near **0.22–0.28** after measuring real enroll + site pairs; adjust from data.
+| Engine | Guidance |
+|--------|----------|
+| MobileFaceNet | Live same-person often ~**0.20–0.35**; do **not** use 0.85 |
+| InsightFace | Measure on real enroll+live pairs after Android dual embedder; typically a higher usable band |
 
-## Smoke curl
+## Smoke curl (local / Hetzner)
 
 ```bash
-curl -sS http://127.0.0.1:8080/health
+export EMBEDDING_AUTH_TOKEN='…'
 
+curl -sS http://127.0.0.1:8080/health | jq .
+
+# MobileFaceNet (default)
 curl -sS -X POST "http://127.0.0.1:8080/v1/embeddings" \
   -H "Authorization: Bearer $EMBEDDING_AUTH_TOKEN" \
-  -F "image=@./tests/fixtures/face.jpg" \
-  -F "employeeId=test-employee" \
-  -F "detectFace=true"
+  -F "image=@./images/your_face.jpg" \
+  -F "detectFace=true" | jq '.data|{engine,embeddingDim,modelVersion}'
+
+# InsightFace
+curl -sS -X POST "http://127.0.0.1:8080/v1/embeddings" \
+  -H "Authorization: Bearer $EMBEDDING_AUTH_TOKEN" \
+  -F "image=@./images/your_face.jpg" \
+  -F "engine=insightface" \
+  -F "detectFace=true" | jq '.data|{engine,embeddingDim,modelVersion}'
 ```
+
+## Hetzner redeploy checklist
+
+1. `git pull` (+ LFS for ONNX if needed)
+2. `.env`: `DEFAULT_ENGINE=mobilefacenet`, `INSIGHTFACE_ROOT=/app/models/buffalo_s`
+3. `docker compose build && docker compose up -d`
+4. `/health` shows both engines; MFNet `ok` must stay true
+5. Website can keep omitting `engine` until Phase 2 (defaults to MobileFaceNet)
+
+## Android vs server (InsightFace)
+
+After Android InsightFace embedder exists: same aligned crop on both sides → cosine ≥ **0.99**. Full-image paths must share the same detect/align policy.

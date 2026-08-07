@@ -222,6 +222,10 @@ FACE_CROP_MARGIN=0.25
 MIN_FACE_SIZE=40
 # Production: do not persist enrollment crops on a shared host
 EMBEDDING_SAVE_CROPS_DIR=
+# Dual-engine
+DEFAULT_ENGINE=mobilefacenet
+INSIGHTFACE_ROOT=/app/models/buffalo_s
+INSIGHTFACE_MODEL_VERSION=2
 ```
 
 Generate a token:
@@ -239,7 +243,7 @@ Never commit `.env`. Keep it only on the server (and your secret store).
 - Binds **`127.0.0.1:8080:8080`** (loopback only — safe next to CloudPanel)
 - Mounts `./models` read-only
 - `restart: unless-stopped`
-- Limits ~2 CPU / 2 GB RAM
+- Limits ~2 CPU / **4 GB** RAM (MobileFaceNet + InsightFace buffalo_s)
 
 Optional: remove the `./images` volume and `EMBEDDING_SAVE_CROPS_DIR` from compose `environment` so production never writes crops. Empty `.env` value is enough if the env override is cleared.
 

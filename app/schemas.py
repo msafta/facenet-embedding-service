@@ -19,6 +19,7 @@ class FaceInfo(BaseModel):
 
 class EmbeddingData(BaseModel):
     employeeId: Optional[str] = None
+    engine: str = "mobilefacenet"
     modelVersion: int
     embeddingDim: int
     vector: list[float] = Field(..., min_length=1)
@@ -30,11 +31,21 @@ class EmbeddingResponse(BaseModel):
     data: EmbeddingData
 
 
+class EngineHealth(BaseModel):
+    ok: bool
+    embeddingDim: int
+    modelVersion: int
+    modelSha256: str = ""
+
+
 class HealthResponse(BaseModel):
     ok: bool
+    # Legacy fields = default engine (backward compatible with website checks)
     modelVersion: int
     modelSha256: str
     embeddingDim: int
+    defaultEngine: str = "mobilefacenet"
+    engines: dict[str, EngineHealth] = Field(default_factory=dict)
 
 
 class ErrorBody(BaseModel):

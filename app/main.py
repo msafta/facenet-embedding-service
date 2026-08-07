@@ -11,7 +11,13 @@ from fastapi.responses import JSONResponse
 from PIL import Image
 
 from app.auth import require_auth
-from app.config import Settings, get_settings
+from app.config import (
+    ENGINE_INSIGHTFACE,
+    ENGINE_MOBILEFACENET,
+    Settings,
+    get_settings,
+    normalize_engine,
+)
 from app.detector import (
     FaceDetector,
     FaceTooSmallError,
@@ -20,10 +26,12 @@ from app.detector import (
 )
 from app.embedder import FaceEmbedder, ModelUnavailableError
 from app.image_io import InvalidImageError, decode_image
+from app.insightface_embedder import InsightFaceEmbedder
 from app.schemas import (
     BoundingBox,
     EmbeddingData,
     EmbeddingResponse,
+    EngineHealth,
     ErrorBody,
     FaceInfo,
     HealthResponse,
@@ -33,6 +41,7 @@ logger = logging.getLogger("asphaltos.embedding")
 
 _embedder: FaceEmbedder | None = None
 _detector: FaceDetector | None = None
+_insightface: InsightFaceEmbedder | None = None
 
 
 def get_embedder() -> FaceEmbedder:
@@ -47,14 +56,22 @@ def get_detector() -> FaceDetector:
     return _detector
 
 
+def get_insightface() -> InsightFaceEmbedder:
+    if _insightface is None or not _insightface.available:
+        raise ModelUnavailableError("InsightFace model is not loaded")
+    return _insightface
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global _embedder, _detector
+    global _embedder, _detector, _insightface
     settings = get_settings()
     logging.basicConfig(level=settings.log_level.upper())
 
     _embedder = FaceEmbedder(settings)
     _detector = FaceDetector(settings)
+    _insightface = InsightFaceEmbedder(settings)
+
     try:
         _embedder.load()
         logger.info(
@@ -64,8 +81,15 @@ async def lifespan(app: FastAPI):
             _embedder.model_sha256[:12],
         )
     except ModelUnavailableError:
-        logger.exception("Failed to load embedding model")
-        # Stay up so /health can report MODEL_UNAVAILABLE path via dim/sha empty
+        logger.exception("Failed to load MobileFaceNet model")
+
+    try:
+        _insightface.load()
+    except ModelUnavailableError:
+        logger.exception(
+            "Failed to load InsightFace buffalo_s (MobileFaceNet enroll still available)"
+        )
+        # Soft-fail: leave _insightface instance with available=False
 
     yield
 
@@ -73,16 +97,20 @@ async def lifespan(app: FastAPI):
         _detector.close()
     if _embedder is not None:
         _embedder.close()
+    if _insightface is not None:
+        _insightface.close()
     _detector = None
     _embedder = None
+    _insightface = None
 
 
 app = FastAPI(
     title="AsphaltOS Face Embedding Service",
-    version="1.0.0",
+    version="1.1.0",
     description=(
-        "Internal enrollment service: image → MobileFaceNet 192-D L2 vector. "
-        "Same locked TFLite as the Android Pontaj app."
+        "Internal enrollment service: image → embedding. "
+        "Engines: mobilefacenet (192-D TFLite, default) | insightface buffalo_s (512-D). "
+        "Same locked models as Android when each engine is selected."
     ),
     lifespan=lifespan,
 )
@@ -124,15 +152,53 @@ def _maybe_save_crop(
     return str(path)
 
 
+def _engine_health(
+    settings: Settings,
+    *,
+    engine: str,
+) -> EngineHealth:
+    if engine == ENGINE_MOBILEFACENET:
+        emb = _embedder
+        return EngineHealth(
+            ok=emb is not None and emb.available,
+            embeddingDim=(
+                emb.embedding_dim if emb and emb.available else settings.embedding_dim
+            ),
+            modelVersion=settings.embedding_model_version,
+            modelSha256=emb.model_sha256 if emb and emb.model_sha256 else "",
+        )
+    ife = _insightface
+    return EngineHealth(
+        ok=ife is not None and ife.available,
+        embeddingDim=(
+            ife.embedding_dim
+            if ife and ife.available
+            else settings.insightface_embedding_dim
+        ),
+        modelVersion=settings.insightface_model_version,
+        modelSha256=ife.model_sha256 if ife and ife.model_sha256 else "",
+    )
+
+
 @app.get("/health", response_model=HealthResponse)
 def health(settings: Annotated[Settings, Depends(get_settings)]) -> HealthResponse:
-    emb = _embedder
-    ok = emb is not None and emb.available
+    try:
+        default = normalize_engine(settings.default_engine, ENGINE_MOBILEFACENET)
+    except ValueError:
+        default = ENGINE_MOBILEFACENET
+
+    engines = {
+        ENGINE_MOBILEFACENET: _engine_health(settings, engine=ENGINE_MOBILEFACENET),
+        ENGINE_INSIGHTFACE: _engine_health(settings, engine=ENGINE_INSIGHTFACE),
+    }
+    default_status = engines[default]
     return HealthResponse(
-        ok=ok,
-        modelVersion=settings.embedding_model_version,
-        modelSha256=emb.model_sha256 if emb and emb.model_sha256 else "",
-        embeddingDim=emb.embedding_dim if emb and emb.available else settings.embedding_dim,
+        ok=default_status.ok,
+        modelVersion=default_status.modelVersion,
+        modelSha256=default_status.modelSha256,
+        embeddingDim=default_status.embeddingDim,
+        defaultEngine=default,
+        engines=engines,
     )
 
 
@@ -152,11 +218,12 @@ async def create_embedding(
     image: UploadFile = File(..., description="JPEG/PNG enrollment photo"),
     employeeId: Optional[str] = Form(default=None),
     detectFace: bool = Form(default=True),
+    engine: Optional[str] = Form(default=None),
 ):
     try:
-        embedder = get_embedder()
-    except ModelUnavailableError:
-        return _error(503, "MODEL_UNAVAILABLE", "TFLite model failed to load")
+        selected = normalize_engine(engine, settings.default_engine)
+    except ValueError as exc:
+        return _error(400, "INVALID_ENGINE", str(exc))
 
     raw = await image.read()
     try:
@@ -164,10 +231,32 @@ async def create_embedding(
     except InvalidImageError as exc:
         return _error(400, "INVALID_IMAGE", str(exc))
 
+    if selected == ENGINE_INSIGHTFACE:
+        return await _embed_insightface(
+            settings, pil, image.filename, employeeId, detectFace
+        )
+
+    return await _embed_mobilefacenet(
+        settings, pil, image.filename, employeeId, detectFace
+    )
+
+
+async def _embed_mobilefacenet(
+    settings: Settings,
+    pil: Image.Image,
+    upload_name: str | None,
+    employee_id: str | None,
+    detect_face: bool,
+) -> EmbeddingResponse | JSONResponse:
+    try:
+        embedder = get_embedder()
+    except ModelUnavailableError:
+        return _error(503, "MODEL_UNAVAILABLE", "TFLite model failed to load")
+
     face_info: FaceInfo | None = None
     crop = pil
 
-    if detectFace:
+    if detect_face:
         try:
             detected = get_detector().detect_and_crop(pil)
         except NoFaceError as exc:
@@ -187,8 +276,7 @@ async def create_embedding(
             ),
             detector=detected.detector,
         )
-        _maybe_save_crop(settings, crop, image.filename, employeeId)
-    # detectFace=false: treat whole image as a tight face crop (caller-supplied)
+        _maybe_save_crop(settings, crop, upload_name, employee_id)
 
     try:
         vector = embedder.embed(crop)
@@ -197,8 +285,65 @@ async def create_embedding(
 
     return EmbeddingResponse(
         data=EmbeddingData(
-            employeeId=employeeId,
+            employeeId=employee_id,
+            engine=ENGINE_MOBILEFACENET,
             modelVersion=settings.embedding_model_version,
+            embeddingDim=int(vector.shape[0]),
+            vector=[float(x) for x in vector.tolist()],
+            face=face_info,
+        )
+    )
+
+
+async def _embed_insightface(
+    settings: Settings,
+    pil: Image.Image,
+    upload_name: str | None,
+    employee_id: str | None,
+    detect_face: bool,
+) -> EmbeddingResponse | JSONResponse:
+    try:
+        ife = get_insightface()
+    except ModelUnavailableError:
+        return _error(503, "MODEL_UNAVAILABLE", "InsightFace model failed to load")
+
+    try:
+        vector, face_meta = ife.embed_from_image(pil, detect_face=detect_face)
+    except NoFaceError as exc:
+        return _error(400, "NO_FACE", str(exc))
+    except MultipleFacesError as exc:
+        return _error(400, "MULTIPLE_FACES", str(exc))
+    except FaceTooSmallError as exc:
+        return _error(422, "FACE_TOO_SMALL", str(exc))
+    except ModelUnavailableError:
+        return _error(503, "MODEL_UNAVAILABLE", "InsightFace model failed to load")
+
+    face_info: FaceInfo | None = None
+    if face_meta is not None:
+        face_info = FaceInfo(
+            boundingBox=BoundingBox(
+                x=int(face_meta["x"]),
+                y=int(face_meta["y"]),
+                width=int(face_meta["width"]),
+                height=int(face_meta["height"]),
+            ),
+            detector=str(face_meta["detector"]),
+        )
+        # Optional crop dump: approximate bbox crop for debugging
+        x, y, w, h = (
+            face_info.boundingBox.x,
+            face_info.boundingBox.y,
+            face_info.boundingBox.width,
+            face_info.boundingBox.height,
+        )
+        crop = pil.crop((x, y, x + w, y + h))
+        _maybe_save_crop(settings, crop, upload_name, employee_id)
+
+    return EmbeddingResponse(
+        data=EmbeddingData(
+            employeeId=employee_id,
+            engine=ENGINE_INSIGHTFACE,
+            modelVersion=settings.insightface_model_version,
             embeddingDim=int(vector.shape[0]),
             vector=[float(x) for x in vector.tolist()],
             face=face_info,
