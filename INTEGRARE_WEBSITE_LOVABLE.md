@@ -1,27 +1,36 @@
 # Integrare Website AsphaltOS → Serviciu Embedding (MobileFaceNet)
 
-Document pentru echipa Lovable (website / HR).  
+Document pentru echipa Lovable (website / HR) + **Supabase Edge Functions**.  
 Serviciul de embedding generează vectorul facial la salvarea / actualizarea pozei de înscriere a angajatului. **Nu** face recunoaștere și **nu** decide identitatea — doar `imagine → vector`.
 
 Recunoașterea rămâne pe telefon (Pontaj). Website-ul + API-ul principal stochează vectorul și îl trimit pe mobil prin `bootstrap` / `sync`.
 
+**Serviciu live (producție):**
+
+```text
+https://embeddings.asphalt-os.com
+```
+
+Health (fără auth): `GET https://embeddings.asphalt-os.com/health` → verificat OK (`embeddingDim: 192`, `modelVersion: 1`).
+
 ---
 
-## 1. Setări necesare pe Website / backend
+## 1. Setări necesare (Supabase / Lovable)
 
-Configurează aceste variabile de mediu (sau secrets în Lovable / hosting), **nu** în codul client public:
+Configurează aceste **secrets** (Supabase Edge Function secrets / env), **nu** în codul client (browser):
 
-| Setare | Exemplu | Descriere |
-|--------|---------|-----------|
-| `EMBEDDING_SERVICE_URL` | `http://10.x.x.x:8080` sau `https://embed.internal.example.com` | URL de bază al serviciului (fără slash final) |
-| `EMBEDDING_SERVICE_TOKEN` | secret lung, același ca pe server | Token shared secret pentru autentificare |
+| Setare | Valoare producție | Descriere |
+|--------|-------------------|-----------|
+| `EMBEDDING_SERVICE_URL` | `https://embeddings.asphalt-os.com` | URL de bază (**fără** slash final) |
+| `EMBEDDING_SERVICE_TOKEN` | același secret ca pe server | Shared secret; pe server se numește `EMBEDDING_AUTH_TOKEN` |
 
 **Important:**
 
-- Apelurile trebuie făcute **din backend-ul website-ului** (server-side), nu din browserul utilizatorului — altfel tokenul ar fi expus.
-- Serviciul este **intern**: rețea privată Hetzner / firewall allowlist / reverse proxy. Nu-l expune public fără auth + TLS.
-- La deploy pe Hetzner, `EMBEDDING_SERVICE_TOKEN` trebuie să fie **identic** cu `EMBEDDING_AUTH_TOKEN` din `.env`-ul serviciului de embedding.
-- Timeout recomandat: **10–30 s** (CPU, ~sub 500 ms tipic, dar enrollment poate varia).
+- Apelurile se fac **doar din Supabase Edge Functions** (sau alt backend), **niciodată** din browser — altfel tokenul e expus.
+- Autentificare: header `Authorization: Bearer <EMBEDDING_SERVICE_TOKEN>` (sau `X-Embedding-Token`).
+- Nu se folosește allowlist pe IP: egress-ul Supabase nu e stabil. Securitatea = **HTTPS + Bearer token**.
+- Timeout recomandat în Edge Function: **10–30 s** (enrollment pe CPU; tipic sub ~500 ms–câteva secunde).
+- `/health` este public (OK pentru monitoring). `/v1/embeddings` **necesită** token.
 
 Mapare către modelul mobil (`FaceEmbeddingDto`):
 
@@ -39,27 +48,21 @@ Mapare către modelul mobil (`FaceEmbeddingDto`):
 
 ### 2.1. Health check (opțional, fără auth)
 
-Folosit la startup / monitoring.
-
 ```http
-GET {EMBEDDING_SERVICE_URL}/health
+GET https://embeddings.asphalt-os.com/health
 ```
-
-Nu necesită token.
-
----
 
 ### 2.2. Generare embedding (obligatoriu la salvare poză)
 
-Apelat când se creează sau se înlocuiește poza de enrollment a angajatului.
+Apelat din Edge Function când se creează sau se înlocuiește poza de enrollment.
 
 ```http
-POST {EMBEDDING_SERVICE_URL}/v1/embeddings
+POST https://embeddings.asphalt-os.com/v1/embeddings
 Authorization: Bearer {EMBEDDING_SERVICE_TOKEN}
 Content-Type: multipart/form-data
 ```
 
-Alternativ la header-ul Bearer, este acceptat și:
+Alternativ la Bearer:
 
 ```http
 X-Embedding-Token: {EMBEDDING_SERVICE_TOKEN}
@@ -71,27 +74,58 @@ X-Embedding-Token: {EMBEDDING_SERVICE_TOKEN}
 |------|-----|-------------|------|
 | `image` | fișier | da | JPEG sau PNG — poza de înscriere |
 | `employeeId` | string | nu | Echo în răspuns; util pentru log / upsert |
-| `detectFace` | bool | nu (default `true`) | `true` = detectează o singură față și crop; `false` = întreaga imagine e tratată ca crop de față |
+| `detectFace` | bool | nu (default `true`) | `true` = detectează o singură față și crop; `false` = imaginea e deja crop de față |
 
-**Recomandare v1 website:** `detectFace=true` (utilizatorul încarcă o poză frontală clară, o singură persoană).
+**Recomandare v1:** `detectFace=true` (poză frontală clară, o singură persoană).
 
 #### Exemplu `curl`
 
 ```bash
-curl -sS -X POST "$EMBEDDING_SERVICE_URL/v1/embeddings" \
+curl -sS -X POST "https://embeddings.asphalt-os.com/v1/embeddings" \
   -H "Authorization: Bearer $EMBEDDING_SERVICE_TOKEN" \
   -F "image=@./poza-angajat.jpg" \
   -F "employeeId=uuid-angajat" \
   -F "detectFace=true"
 ```
 
+#### Notă pentru Supabase Edge Functions (Deno)
+
+Construiește `FormData` / `multipart` și apelează cu `fetch`. Exemplu orientativ:
+
+```ts
+const form = new FormData();
+form.append(
+  "image",
+  new Blob([imageBytes], { type: "image/jpeg" }),
+  "enroll.jpg",
+);
+form.append("employeeId", employeeId);
+form.append("detectFace", "true");
+
+const res = await fetch(`${EMBEDDING_SERVICE_URL}/v1/embeddings`, {
+  method: "POST",
+  headers: {
+    Authorization: `Bearer ${EMBEDDING_SERVICE_TOKEN}`,
+    // Nu seta manual Content-Type — fetch pune boundary-ul pentru multipart
+  },
+  body: form,
+});
+
+const body = await res.json();
+if (!res.ok || body.success !== true) {
+  // mapează body.code → UX (NO_FACE, MULTIPLE_FACES, …)
+  throw new Error(body.code ?? `HTTP_${res.status}`);
+}
+// body.data.vector, body.data.modelVersion, …
+```
+
 #### Flux recomandat pe website
 
-1. Utilizatorul încarcă / înlocuiește poza angajatului.
-2. Backend-ul apelează `POST /v1/embeddings`.
-3. **Succes:** salvează poza în storage + upsert embedding (`employeeId`, `version`, `vector`).
-4. **Eroare față** (`NO_FACE`, `MULTIPLE_FACES`, `FACE_TOO_SMALL`): blochează salvarea ca „enrollment complet” sau marchează „înscriere incompletă” și afișează mesaj clar în UI.
-5. **Eroare tehnică** (`UNAUTHORIZED`, `MODEL_UNAVAILABLE`, timeout): mesaj de tip „serviciu indisponibil”, retry / support — nu șterge embedding-ul vechi dacă exista deja unul valid.
+1. Utilizatorul încarcă / înlocuiește poza angajatului (UI Lovable).
+2. Edge Function (sau backend) apelează `POST /v1/embeddings`.
+3. **Succes:** salvează poza în storage (ex. Supabase Storage) + upsert embedding (`employeeId`, `version`, `vector`).
+4. **Eroare față** (`NO_FACE`, `MULTIPLE_FACES`, `FACE_TOO_SMALL`): blochează „enrollment complet” sau marchează „înscriere incompletă” + mesaj clar în UI.
+5. **Eroare tehnică** (`UNAUTHORIZED`, `MODEL_UNAVAILABLE`, timeout): „serviciu indisponibil”, retry / support — **nu** șterge embedding-ul vechi dacă exista deja unul valid.
 
 La schimbarea modelului pe server (`modelVersion` incrementat): job de re-înscriere în batch pentru toți angajații cu poză.
 
@@ -113,9 +147,9 @@ La schimbarea modelului pe server (`modelVersion` incrementat): job de re-înscr
 | Câmp | Semnificație |
 |------|----------------|
 | `ok` | `true` dacă modelul TFLite e încărcat |
-| `modelVersion` | Versiunea logică a embedding-ului (se incrementează la schimbarea modelului) |
-| `modelSha256` | Hash-ul fișierului `mobilefacenet.tflite` |
-| `embeddingDim` | Dimensiunea vectorului (**192**) |
+| `modelVersion` | Versiunea logică (se incrementează la schimbarea modelului) |
+| `modelSha256` | Hash-ul `mobilefacenet.tflite` |
+| `embeddingDim` | **192** |
 
 Dacă `ok` este `false`, nu apela enrollment până la remediere.
 
@@ -145,9 +179,9 @@ Dacă `ok` este `false`, nu apela enrollment până la remediere.
 | `data.employeeId` | Echo din request (sau `null`) |
 | `data.modelVersion` | De salvat ca `version` în DB / sync mobil |
 | `data.embeddingDim` | Trebuie să fie `192` |
-| `data.vector` | Lista de 192 float, **L2-normalizată** — gata de trimis pe telefon |
-| `data.face` | Prezent dacă `detectFace=true`; `null` dacă `detectFace=false` |
-| `data.face.boundingBox` | Cutia de crop (după marginea de 25%), în pixeli pe imaginea orientată EXIF |
+| `data.vector` | 192 float, **L2-normalizate** — gata de trimis pe telefon |
+| `data.face` | Prezent dacă `detectFace=true`; `null` dacă `false` |
+| `data.face.boundingBox` | Crop (după marginea de 25%), pixeli pe imaginea cu EXIF aplicat |
 | `data.face.detector` | Momentan `"mediapipe"` |
 
 **Nu** logați vectorul complet sau imaginea brută în logurile de producție.
@@ -172,28 +206,31 @@ Corp tipic:
 | 400 | `NO_FACE` | Nicio față detectată | Cere o poză frontală clară, o singură persoană |
 | 400 | `MULTIPLE_FACES` | Mai multe fețe | Cere o poză doar cu angajatul |
 | 400 | `INVALID_IMAGE` | Fișier corupt / format nesuportat | Reîncarcă JPEG/PNG valid |
-| 401 | `UNAUTHORIZED` | Token lipsă sau greșit | Config / ops — nu e greșeala userului |
+| 401 | `UNAUTHORIZED` | Token lipsă sau greșit | Config / secrets — nu e greșeala userului |
 | 422 | `FACE_TOO_SMALL` | Fața e prea mică în cadru | Cere o poză mai apropiată |
 | 503 | `MODEL_UNAVAILABLE` | Modelul TFLite nu e încărcat | Retry / alertă ops |
 
-Mesajele din `message` sunt în engleză (serviciu); website-ul poate mapa `code` la texte românești în UI.
+Mesajele din `message` sunt în engleză; mapează `code` la texte românești în UI.
 
 ---
 
-## 4. Checklist scurt pentru Lovable
+## 4. Checklist scurt pentru Lovable / Supabase
 
-- [ ] Secrets: `EMBEDDING_SERVICE_URL` + `EMBEDDING_SERVICE_TOKEN` (doar server-side)
-- [ ] La create/update poză angajat → `POST /v1/embeddings` cu `detectFace=true`
+- [ ] Secrets: `EMBEDDING_SERVICE_URL=https://embeddings.asphalt-os.com` + `EMBEDDING_SERVICE_TOKEN` (doar Edge Function / server)
+- [ ] Apel **doar** din Edge Function, nu din browser
+- [ ] La create/update poză angajat → `POST /v1/embeddings` cu `detectFace=true` (multipart)
 - [ ] La succes → upsert `employeeId` + `version` (`modelVersion`) + `vector`
 - [ ] La `NO_FACE` / `MULTIPLE_FACES` / `FACE_TOO_SMALL` → UX clar, fără embedding invalid
 - [ ] Bootstrap/sync mobil servește embeddings pentru angajații înscriși
 - [ ] Nu expune tokenul în frontend; nu loga imaginile / vectorii compleți
+- [ ] Timeout Edge Function suficient (10–30 s)
 
 ---
 
 ## 5. Referințe
 
 - Contract detaliat: `PLAN.md` din repo-ul `AsphaltOS-face-embedding-service`
+- Deploy Hetzner / CloudPanel: `deploy/DEPLOY_HETZNER.md`
 - Preprocesare / crop: `PREPROCESS.md`
-- Verificare parity Android (cosine ~0.99 pe fixture real): `VERIFY.md`
-- OpenAPI local: `{EMBEDDING_SERVICE_URL}/docs` când serviciul rulează
+- Parity Android (cosine ~0.987 pe fixture real): `VERIFY.md`
+- OpenAPI: `https://embeddings.asphalt-os.com/docs` (același host; nu e nevoie pentru producție)
