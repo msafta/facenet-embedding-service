@@ -12,5 +12,9 @@ tflite-runtime==2.14.0; platform_system == "Linux"
 tensorflow==2.16.2; platform_system != "Linux"
 # InsightFace buffalo_s (locked ONNX under models/buffalo_s)
 onnxruntime==1.20.1
+# ONNX 1.17 supports the ml-dtypes version required by TensorFlow 2.16.
+onnx==1.17.0
 insightface==0.7.3
+# MediaPipe also installs opencv-contrib-python. Keep both cv2 builds on 4.10.0.
+opencv-contrib-python==4.10.0.84
 opencv-python-headless==4.10.0.84
