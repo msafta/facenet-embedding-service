@@ -8,7 +8,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 ENGINE_MOBILEFACENET = "mobilefacenet"
 ENGINE_INSIGHTFACE = "insightface"
-VALID_ENGINES = frozenset({ENGINE_MOBILEFACENET, ENGINE_INSIGHTFACE})
+ENGINE_SFACE = "sface"
+VALID_ENGINES = frozenset({ENGINE_MOBILEFACENET, ENGINE_INSIGHTFACE, ENGINE_SFACE})
 
 
 def _repo_root() -> Path:
@@ -43,12 +44,13 @@ class Settings(BaseSettings):
     # When set (e.g. /app/images), write detected face crops as JPEG for parity debug.
     embedding_save_crops_dir: str | None = None
 
-    # Dual-engine (env: DEFAULT_ENGINE, INSIGHTFACE_ROOT, …)
+    # Engine configuration
     default_engine: str = ENGINE_MOBILEFACENET
     insightface_root: str = _default_insightface_root()
     insightface_model_version: int = 2
     insightface_embedding_dim: int = 512
     insightface_pack_name: str = "buffalo_s"
+    sface_root: str = str(_repo_root() / "models" / "sface")
 
 
 @lru_cache
